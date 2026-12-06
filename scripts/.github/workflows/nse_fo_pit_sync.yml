@@ -1,0 +1,87 @@
+name: NSE 200 F&O PIT -> Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-12-01"
+      end_date:
+        description: "End date (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-06"
+      max_days:
+        description: "Max trading days per run"
+        required: true
+        default: "350"
+  schedule:
+    - cron: "0 14 * * 1-5"
+
+concurrency:
+  group: nse-fo-pit-sync
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install and configure rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y rclone
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          rclone listremotes
+
+      - name: Pull equity PIT zip and state DB from Google Drive
+        env:
+          GDRIVE_ROOT: ${{ secrets.GDRIVE_ROOT }}
+        run: |
+          mkdir -p work/state work/eod_fo_pit_parquet
+          rclone copy "$GDRIVE_ROOT/inputs/nifty200_audit_small.zip" work/ --tpslimit 8 --fast-list
+          rclone copy "$GDRIVE_ROOT/state/step1_state.sqlite" work/state/ --tpslimit 8 || true
+
+      - name: Run NSE F&O PIT downloader & normalizer
+        env:
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: |
+          START_DATE="${{ github.event.inputs.start_date || '2021-12-01' }}"
+          END_DATE="${{ github.event.inputs.end_date || '' }}"
+          MAX_DAYS="${{ github.event.inputs.max_days || '350' }}"
+
+          ARGS="--start-date $START_DATE --max-days $MAX_DAYS"
+          if [ -n "$END_DATE" ]; then
+            ARGS="$ARGS --end-date $END_DATE"
+          fi
+          python scripts/build_nse_fo_pit.py $ARGS
+
+      - name: Upload new Parquet partitions & state DB to Google Drive
+        if: always()
+        env:
+          GDRIVE_ROOT: ${{ secrets.GDRIVE_ROOT }}
+        run: |
+          rclone copy work/eod_fo_pit_parquet "$GDRIVE_ROOT/eod_fo_pit_parquet" \
+            --tpslimit 8 \
+            --transfers 4 \
+            --drive-chunk-size 64M \
+            --drive-stop-on-upload-limit \
+            --fast-list \
+            --stats 30s
+          rclone copy work/state/step1_state.sqlite "$GDRIVE_ROOT/state" \
+            --tpslimit 8
