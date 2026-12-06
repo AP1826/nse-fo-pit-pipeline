@@ -1,0 +1,99 @@
+name: DhanHQ 1m Rolling Options -> Google Drive
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "indices (ATM±10) or stocks (ATM±3)"
+        required: true
+        type: choice
+        options:
+          - indices
+          - stocks
+        default: "indices"
+      start_date:
+        description: "Start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-12-01"
+      end_date:
+        description: "End date (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-06"
+      top_n_stocks:
+        description: "Stocks mode: top N liquid F&O stocks (0 = all)"
+        required: true
+        default: "50"
+      max_calls:
+        description: "Max Dhan API calls this run (daily cap is 100,000)"
+        required: true
+        default: "45000"
+      max_minutes:
+        description: "Max runtime minutes (safe < 300)"
+        required: true
+        default: "240"
+
+concurrency:
+  group: dhan-intraday-sync
+  cancel-in-progress: false
+
+jobs:
+  dhan-backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install and configure rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y rclone
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+      - name: Pull Step 1 EOD Parquet & Step 2 State DB from Google Drive
+        env:
+          GDRIVE_ROOT: ${{ secrets.GDRIVE_ROOT }}
+        run: |
+          mkdir -p work/state work/eod_fo_pit_parquet work/dhan_rolling_1m
+          rclone copy "$GDRIVE_ROOT/eod_fo_pit_parquet" work/eod_fo_pit_parquet --tpslimit 8 --transfers 8 --fast-list
+          rclone copy "$GDRIVE_ROOT/state/step2_dhan_state.sqlite" work/state/ --tpslimit 8 || true
+
+      - name: Run DhanHQ 1m Rolling Option Backfill
+        env:
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+        run: |
+          python scripts/backfill_dhan_intraday.py \
+            --mode "${{ github.event.inputs.mode }}" \
+            --interval "1" \
+            --start-date "${{ github.event.inputs.start_date }}" \
+            --end-date "${{ github.event.inputs.end_date }}" \
+            --top-n-stocks "${{ github.event.inputs.top_n_stocks }}" \
+            --max-calls "${{ github.event.inputs.max_calls }}" \
+            --max-minutes "${{ github.event.inputs.max_minutes }}"
+
+      - name: Upload 1m Parquet partitions & state DB to Google Drive
+        if: always()
+        env:
+          GDRIVE_ROOT: ${{ secrets.GDRIVE_ROOT }}
+        run: |
+          rclone copy work/dhan_rolling_1m "$GDRIVE_ROOT/dhan_rolling_1m" \
+            --tpslimit 8 \
+            --transfers 4 \
+            --drive-chunk-size 64M \
+            --drive-stop-on-upload-limit \
+            --fast-list \
+            --stats 30s
+          rclone copy work/state/step2_dhan_state.sqlite "$GDRIVE_ROOT/state" \
+            --tpslimit 8
