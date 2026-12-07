@@ -15,13 +15,17 @@ SCRIP_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 
 REQUIRED_FIELDS = ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"]
 
-# Core NSE F&O Index underlying securityIds on DhanHQ
+# Core NSE & BSE F&O Index underlying securityIds on DhanHQ
 INDEX_SECURITY_IDS = {
     "NIFTY": "13",
     "BANKNIFTY": "25",
     "FINNIFTY": "27",
     "MIDCPNIFTY": "442",
+    "SENSEX": "51",
+    "BANKEX": "69",
 }
+
+BSE_INDEX_IDS = {"51", "69"}
 
 STOCK_STRIKES = [f"ATM{i:+d}" if i != 0 else "ATM" for i in range(-3, 4)]    # ATM-3 .. ATM+3
 INDEX_STRIKES = [f"ATM{i:+d}" if i != 0 else "ATM" for i in range(-10, 11)]  # ATM-10 .. ATM+10
@@ -105,7 +109,6 @@ def build_task_list(
     if not pq_files:
         raise FileNotFoundError(f"No Step 1 Parquet files found in {eod_dir}")
 
-    # Collect trading dates and stock turnover from Step 1 EOD data
     trading_dates: set[date] = set()
     stock_day_pairs: list[tuple[str, date]] = []
     stock_turnover: dict[str, float] = {}
@@ -143,7 +146,6 @@ def build_task_list(
                 tasks.append(("OPTIDX", sym.upper(), sid, d))
         return tasks
 
-    # Stocks mode: rank by total EOD option turnover so most liquid names download first
     ranked_symbols = sorted(stock_turnover.keys(), key=lambda s: stock_turnover[s], reverse=True)
     if top_n_stocks > 0:
         ranked_symbols = ranked_symbols[:top_n_stocks]
@@ -155,7 +157,6 @@ def build_task_list(
         for (sym, d) in stock_day_pairs
         if sym in allowed
     ]
-    # Sort by liquidity rank first, then newest date first
     filtered.sort(key=lambda x: (rank_idx[x[1]], -x[3].toordinal()))
     log.info("Prepared %d stock-day tasks across %d liquid stocks", len(filtered), len(allowed))
     return filtered
@@ -179,7 +180,7 @@ def fetch_rolling_leg(
 ) -> tuple[list[dict], int]:
     """Fetches one (strike, option_type, trade_date) leg. Returns (rows, api_calls_used)."""
     payload = {
-        "exchangeSegment": "NSE_FNO",
+        "exchangeSegment": "BSE_FNO" if str(security_id) in BSE_INDEX_IDS else "NSE_FNO",
         "interval": interval,
         "securityId": str(security_id),
         "instrument": instrument,
@@ -251,11 +252,11 @@ def fetch_rolling_leg(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["indices", "stocks"], required=True)
-    parser.add_argument("--interval", default="1")
-    parser.add_argument("--start-date", default="2021-12-01")
+    parser.add_argument("--interval", default="5")
+    parser.add_argument("--start-date", default="2023-05-15")
     parser.add_argument("--end-date", default=date.today().isoformat())
     parser.add_argument("--top-n-stocks", type=int, default=50, help="0 = all NSE 200 F&O stocks")
-    parser.add_argument("--indices", default="NIFTY,BANKNIFTY")
+    parser.add_argument("--indices", default="SENSEX")
     parser.add_argument("--eod-dir", type=Path, default=Path("work/eod_fo_pit_parquet"))
     parser.add_argument("--out-dir", type=Path, default=Path("work/dhan_rolling_1m"))
     parser.add_argument("--state-db", type=Path, default=Path("work/state/step2_dhan_state.sqlite"))
@@ -309,7 +310,6 @@ def main():
         day_rows = []
 
         try:
-            # For indices, probe ATM CALL with WEEK first; fall back to MONTH if no weekly expiry exists
             expiry_flag = "MONTH"
             if inst == "OPTIDX":
                 probe_rows, c = fetch_rolling_leg(
@@ -325,7 +325,7 @@ def main():
             for st in strikes:
                 for opt_type in ("CALL", "PUT"):
                     if inst == "OPTIDX" and expiry_flag == "WEEK" and st == "ATM" and opt_type == "CALL":
-                        continue  # Already fetched during probe
+                        continue
                     rows, c = fetch_rolling_leg(
                         session, headers, sid, inst, expiry_flag, st, opt_type, d, args.interval, last_call_ts
                     )
