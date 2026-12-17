@@ -256,7 +256,7 @@ def main():
     parser.add_argument("--start-date", default="2023-05-15")
     parser.add_argument("--end-date", default=date.today().isoformat())
     parser.add_argument("--top-n-stocks", type=int, default=50, help="0 = all NSE 200 F&O stocks")
-    parser.add_argument("--indices", default="SENSEX")
+    parser.add_argument("--indices", default="NIFTY")
     parser.add_argument("--eod-dir", type=Path, default=Path("work/eod_fo_pit_parquet"))
     parser.add_argument("--out-dir", type=Path, default=Path("work/dhan_rolling_1m"))
     parser.add_argument("--state-db", type=Path, default=Path("work/state/step2_dhan_state.sqlite"))
